@@ -1,0 +1,59 @@
+name: MailDoctor email check
+description: Fail the build when a domain's SPF, DKIM or DMARC gets worse. Free, no API key.
+author: MailDoctor
+branding:
+  icon: mail
+  color: green
+inputs:
+  domain:
+    description: Domain to check, for example example.com
+    required: true
+  min-grade:
+    description: Lowest acceptable grade, A to F
+    required: false
+    default: B
+  fail-on-breaking-senders:
+    description: Fail when a sending service would fail DMARC under p=reject
+    required: false
+    default: "true"
+outputs:
+  grade:
+    description: Grade A to F
+    value: ${{ steps.check.outputs.grade }}
+  score:
+    description: Score out of 100
+    value: ${{ steps.check.outputs.score }}
+  report-url:
+    description: Link to the full report
+    value: ${{ steps.check.outputs.report-url }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        DOMAIN: ${{ inputs.domain }}
+        MIN_GRADE: ${{ inputs.min-grade }}
+        FAIL_SENDERS: ${{ inputs.fail-on-breaking-senders }}
+      run: |
+        set -euo pipefail
+        url="https://maildoctor.dev/$(printf %s "$DOMAIN" | jq -sRr @uri)"
+        json=""
+        for i in 1 2 3; do
+          code=$(curl -sS -o "$RUNNER_TEMP/md.json" -w "%{http_code}" "$url?format=json") || code=000
+          if [ "$code" = 200 ]; then json=$(cat "$RUNNER_TEMP/md.json"); break; fi
+          echo "MailDoctor returned $code, retrying in $((i*20))s"; sleep $((i*20))
+        done
+        if [ -z "$json" ]; then echo "::warning::MailDoctor could not be reached; skipping the check."; exit 0; fi
+        grade=$(jq -r .grade <<<"$json"); score=$(jq -r .score <<<"$json"); report=$(jq -r .report_url <<<"$json")
+        breaking=$(jq -r ".safe_to_enforce.senders_breaking // 0" <<<"$json")
+        {
+          echo "grade=$grade"; echo "score=$score"; echo "report-url=$report"
+        } >> "$GITHUB_OUTPUT"
+        curl -sS "$url?format=md" >> "$GITHUB_STEP_SUMMARY" || true
+        order="ABCDF"; got=${order%%"$grade"*}; want=${order%%"${MIN_GRADE^^}"*}
+        failed=0
+        if [ ${#got} -gt ${#want} ]; then echo "::error::$DOMAIN is grade $grade ($score/100), below $MIN_GRADE. $report"; failed=1; fi
+        if [ "$FAIL_SENDERS" = "true" ] && [ "$breaking" != "0" ]; then echo "::error::$breaking sending service(s) would fail DMARC. $report"; failed=1; fi
+        if [ $failed = 0 ]; then echo "$DOMAIN: grade $grade ($score/100). $report"; fi
+        exit $failed
